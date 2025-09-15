@@ -1,0 +1,341 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Linq.Expressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Azure;
+using Azure.Data.Tables;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Moq;
+using WeatherAPI.Integration.Configuration;
+using WeatherAPI.Integration.Interfaces;
+using WeatherAPI.Integration.Models;
+using WeatherAPI.Integration.Services;
+using Xunit;
+using Azure.Core;
+using System.Collections;
+using Azure.Core.Pipeline;
+using System.Net;
+using System.IO;
+
+namespace WeatherAPI.Integration.Tests.Services
+{
+    public class WeatherStorageServiceTests : IDisposable
+    {
+        private readonly Mock<TableServiceClient> _mockTableServiceClient;
+        private readonly Mock<TableClient> _mockWeatherTableClient;
+        private readonly Mock<TableClient> _mockEventsTableClient;
+        private readonly WeatherStorageService _storageService;
+        private readonly IOptions<AzureTableSettings> _options;
+        private readonly ILogger<WeatherStorageService> _logger;
+
+        public WeatherStorageServiceTests()
+        {
+            _mockTableServiceClient = new Mock<TableServiceClient>();
+            _mockWeatherTableClient = new Mock<TableClient>();
+            _mockEventsTableClient = new Mock<TableClient>();
+
+            _mockTableServiceClient
+                .Setup(x => x.GetTableClient(It.Is<string>(s => s == "WeatherData")))
+                .Returns(_mockWeatherTableClient.Object);
+
+            _mockTableServiceClient
+                .Setup(x => x.GetTableClient(It.Is<string>(s => s == "RainyDayEvents")))
+                .Returns(_mockEventsTableClient.Object);
+
+            _options = Options.Create(new AzureTableSettings
+            {
+                WeatherTableName = "WeatherData",
+                RainyDayEventsTableName = "RainyDayEvents"
+            });
+
+            _logger = new Mock<ILogger<WeatherStorageService>>().Object;
+            _storageService = new WeatherStorageService(_mockTableServiceClient.Object, _options, _logger);
+        }
+
+        public void Dispose()
+        {
+            // Clean up any resources if needed
+        }
+    
+        private Pageable<T> CreatePageable<T>(IEnumerable<T> items) where T : class
+        {
+            var page = Page<T>.FromValues(
+                items.ToList(),
+                null,
+                Mock.Of<Response>());
+            return Pageable<T>.FromPages(new[] { page });
+        }
+
+        // Custom implementation of TableClient for testing
+        private class FakeTableClient<T> : TableClient where T : class, ITableEntity, new()
+        {
+            private readonly List<T> _items = new List<T>();
+            
+            public FakeTableClient() 
+                : base(new Uri("https://fake-account.table.core.windows.net"), "fakeTable", new TableClientOptions())
+            {
+                // Initialize with empty constructor
+            }
+            
+            public void AddItem(T item)
+            {
+                _items.Add(item);
+            }
+            
+            public override Pageable<TEntity> Query<TEntity>(Expression<Func<TEntity, bool>> filter, int? maxPerPage = null, IEnumerable<string> select = null, CancellationToken cancellationToken = default) where TEntity : class, ITableEntity, new()
+            {
+                // For testing purposes, we'll just return all items that match the filter
+                var filteredItems = _items.OfType<TEntity>().Where(filter.Compile()).ToList();
+                var page = Page<TEntity>.FromValues(filteredItems, null, Mock.Of<Response>());
+                return Pageable<TEntity>.FromPages(new[] { page });
+            }
+            
+            public override AsyncPageable<TEntity> QueryAsync<TEntity>(Expression<Func<TEntity, bool>> filter, int? maxPerPage = null, IEnumerable<string> select = null, CancellationToken cancellationToken = default) where TEntity : class, ITableEntity, new()
+            {
+                // For testing purposes, we'll just return all items that match the filter
+                var filteredItems = _items.OfType<TEntity>().Where(filter.Compile()).ToList();
+                var page = Page<TEntity>.FromValues(filteredItems, null, Mock.Of<Response>());
+                return AsyncPageable<TEntity>.FromPages(new[] { page });
+            }
+            
+            // Required overrides with minimal implementation
+            public override Response AddEntity<TEntity>(TEntity entity, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+            public override Task<Response> AddEntityAsync<TEntity>(TEntity entity, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+            public override Response DeleteEntity(string partitionKey, string rowKey, ETag ifMatch = default, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+            public override Task<Response> DeleteEntityAsync(string partitionKey, string rowKey, ETag ifMatch = default, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+            public override Response<TEntity> GetEntity<TEntity>(string partitionKey, string rowKey, IEnumerable<string> select = null, CancellationToken cancellationToken = default) where TEntity : class, ITableEntity, new() 
+                => throw new NotImplementedException();
+            public override Task<Response<TEntity>> GetEntityAsync<TEntity>(string partitionKey, string rowKey, IEnumerable<string> select = null, CancellationToken cancellationToken = default) where TEntity : class, ITableEntity, new() 
+                => throw new NotImplementedException();
+            public override Response<TEntity> UpdateEntity<TEntity>(TEntity entity, ETag ifMatch, TableUpdateMode mode = TableUpdateMode.Merge, CancellationToken cancellationToken = default) where TEntity : class, ITableEntity, new() 
+                => throw new NotImplementedException();
+            public override Task<Response<TEntity>> UpdateEntityAsync<TEntity>(TEntity entity, ETag ifMatch, TableUpdateMode mode = TableUpdateMode.Merge, CancellationToken cancellationToken = default) where TEntity : class, ITableEntity, new() 
+                => throw new NotImplementedException();
+            public override Response UpsertEntity<TEntity>(TEntity entity, TableUpdateMode mode = TableUpdateMode.Merge, CancellationToken cancellationToken = default) where TEntity : class, ITableEntity, new() 
+                => throw new NotImplementedException();
+            public override Task<Response> UpsertEntityAsync<TEntity>(TEntity entity, TableUpdateMode mode = TableUpdateMode.Merge, CancellationToken cancellationToken = default) where TEntity : class, ITableEntity, new() 
+                => throw new NotImplementedException();
+            public override Response<IReadOnlyList<Response>> SubmitTransaction(IEnumerable<TableTransactionAction> transactionActions, CancellationToken cancellationToken = default) 
+                => throw new NotImplementedException();
+            public override Task<Response<IReadOnlyList<Response>>> SubmitTransactionAsync(IEnumerable<TableTransactionAction> transactionActions, CancellationToken cancellationToken = default) 
+                => throw new NotImplementedException();
+        }
+
+        [Fact]
+        public async Task SaveWeatherDataAsync_AddsEntityToTable()
+        {
+            // Arrange
+            var weatherData = new WeatherData
+            {
+                PartitionKey = "London,UK",
+                RowKey = DateTime.UtcNow.Ticks.ToString(),
+                LocationName = "London",
+                Region = "City of London, Greater London",
+                Country = "UK",
+                Latitude = 51.51,
+                Longitude = -0.13,
+                TemperatureC = 15.5,
+                TemperatureF = 59.9,
+                Condition = "Partly cloudy",
+                Icon = "//cdn.weatherapi.com/weather/64x64/day/116.png",
+                WindKph = 16.9,
+                WindDirection = "SSW",
+                PressureMb = 1012.0,
+                PrecipitationMm = 0.1,
+                Humidity = 82,
+                Cloud = 75,
+                FeelsLikeC = 14.2,
+                VisibilityKm = 10.0,
+                UvIndex = 4.0,
+                GustKph = 24.1,
+                LocalTime = DateTime.UtcNow
+            };
+
+            _mockWeatherTableClient.Setup(x => x.UpsertEntityAsync(It.IsAny<WeatherData>(), TableUpdateMode.Replace, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(Mock.Of<Response>());
+
+            // Act
+            await _storageService.SaveWeatherDataAsync(weatherData);
+
+            // Assert
+            _mockWeatherTableClient.Verify(x => 
+                x.UpsertEntityAsync(
+                    It.Is<WeatherData>(w => 
+                        w.LocationName == weatherData.LocationName && 
+                        w.RowKey == weatherData.RowKey),
+                    TableUpdateMode.Merge,
+                    It.IsAny<CancellationToken>()), 
+                Times.Once);
+        }
+
+        [Fact]
+        public async Task GetLatestWeatherDataAsync_ReturnsLatestData_WhenDataExists()
+        {
+            // Arrange
+            var location = "London,UK";
+            var now = DateTime.UtcNow;
+            var expectedData = new WeatherData
+            {
+                PartitionKey = location,
+                RowKey = now.Ticks.ToString(),
+                LocationName = "London",
+                Region = "Greater London",
+                Country = "UK",
+                TemperatureC = 15.5,
+                Timestamp = now
+            };
+
+            var pageable = CreatePageable(new[] { expectedData });
+            _mockWeatherTableClient
+                .Setup(x => x.Query(It.IsAny<Expression<Func<WeatherData, bool>>>(), It.IsAny<int?>(), It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
+                .Returns(pageable);
+
+            // Act
+            var result = await _storageService.GetLatestWeatherDataAsync(location);
+
+            // Assert
+            Assert.NotNull(result);
+            if (result != null)
+            {
+                Assert.Equal(expectedData.LocationName, result.LocationName);
+                Assert.Equal(expectedData.TemperatureC, result.TemperatureC);
+            }
+        }
+
+        [Fact]
+        public async Task SaveRainyDayEventAsync_AddsEventToTable_WhenRainIsDetected()
+        {
+            // Arrange
+            var location = "London,UK";
+            var weatherData = new WeatherData
+            {
+                LocationName = "London",
+                Region = "Greater London",
+                Country = "UK",
+                PrecipitationMm = 8.5,
+                Condition = "Heavy rain",
+                TemperatureC = 12.0,
+                Humidity = 90,
+                LocalTime = DateTime.UtcNow
+            };
+
+            _mockEventsTableClient.Setup(x => 
+                x.AddEntityAsync(It.IsAny<RainyDayEvent>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(Mock.Of<Response>());
+
+            // Act
+            await _storageService.SaveRainyDayEventAsync(new RainyDayEvent 
+            { 
+                LocationName = weatherData.LocationName,
+                Region = weatherData.Region,
+                Country = weatherData.Country,
+                PrecipitationMm = weatherData.PrecipitationMm,
+                WeatherCondition = weatherData.Condition,
+                TemperatureC = weatherData.TemperatureC,
+                Humidity = weatherData.Humidity,
+                EventTime = DateTime.UtcNow,
+                IsHeavyRain = true
+            });
+
+            // Assert
+            _mockEventsTableClient.Verify(x => 
+                x.AddEntityAsync(
+                    It.Is<RainyDayEvent>(e => 
+                        e.LocationName == weatherData.LocationName &&
+                        e.Region == weatherData.Region &&
+                        e.Country == weatherData.Country &&
+                        e.PrecipitationMm == weatherData.PrecipitationMm &&
+                        e.WeatherCondition == weatherData.Condition &&
+                        e.TemperatureC == weatherData.TemperatureC &&
+                        e.Humidity == weatherData.Humidity &&
+                        e.IsHeavyRain == true),
+                    It.IsAny<CancellationToken>()), 
+                Times.Once);
+        }
+
+        [Fact]
+        public async Task GetRainyDayEventsAsync_ReturnsEvents_WhenTheyExist()
+        {
+            // Arrange
+            var location = "London,UK";
+            var now = DateTime.UtcNow;
+            var expectedEvents = new List<RainyDayEvent>
+            {
+                new()
+                {
+                    PartitionKey = location,
+                    RowKey = now.Ticks.ToString(),
+                    LocationName = "London",
+                    Region = "City of London, Greater London",
+                    Country = "UK",
+                    PrecipitationMm = 10.2,
+                    WeatherCondition = "Heavy rain",
+                    TemperatureC = 12.0,
+                    Humidity = 90,
+                    EventTime = now,
+                    IsHeavyRain = true
+                }
+            };
+
+            var pageable = CreatePageable(expectedEvents);
+            _mockEventsTableClient
+                .Setup(x => x.Query(It.IsAny<Expression<Func<RainyDayEvent, bool>>>(), It.IsAny<int?>(), It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
+                .Returns(pageable);
+
+            // Act
+            var result = await _storageService.GetRainyDayEventsAsync(location, 7);
+
+            // Assert
+            var resultList = result.ToList();
+            Assert.Single(resultList);
+            var eventItem = resultList.First();
+            Assert.Equal(location, eventItem.LocationName);
+        }
+
+        [Fact]
+        public async Task GetWeatherHistoryAsync_ReturnsData_WhenItExists()
+        {
+            // Arrange
+            var location = "London,UK";
+            var now = DateTime.UtcNow;
+            var expectedData = new List<WeatherData>
+            {
+                new() {
+                    PartitionKey = location,
+                    RowKey = now.AddHours(-1).Ticks.ToString(),
+                    LocationName = "Location1",
+                    Region = "Greater London",
+                    Country = "UK",
+                    TemperatureC = 15.0,
+                    Timestamp = now.AddHours(-1)
+                },
+                new() {
+                    PartitionKey = location,
+                    RowKey = now.Ticks.ToString(),
+                    LocationName = "Location2",
+                    Region = "Greater London",
+                    Country = "UK",
+                    TemperatureC = 16.0,
+                    Timestamp = now
+                }
+            };
+
+            var pageable = CreatePageable(expectedData);
+            _mockWeatherTableClient
+                .Setup(x => x.Query(It.IsAny<Expression<Func<WeatherData, bool>>>(), It.IsAny<int?>(), It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
+                .Returns(pageable);
+
+            // Act
+            var result = await _storageService.GetWeatherHistoryAsync(location, 2);
+            var resultList = result.ToList();
+            
+            // Assert
+            Assert.Equal(2, resultList.Count);
+            Assert.Contains(resultList, x => x.LocationName == "Location1");
+            Assert.Contains(resultList, x => x.LocationName == "Location2");
+        }
+    }
+}
